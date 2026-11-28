@@ -1,0 +1,121 @@
+
+#requires -RunAsAdministrator
+
+# ADRIANOHOWLAND VPN
+# Windows Server 2025
+# WireGuard + Headscale
+
+param(
+    [string]$VpnName = "AdrianoHowlandVPN",
+    [string]$Domain = "vpn.example.com",
+    [string]$InstallRoot = "C:\AdrianoHowlandVPN"
+)
+
+$ErrorActionPreference = "Stop"
+
+Write-Host "==================================" -ForegroundColor Cyan
+Write-Host "     ADRIANOHOWLAND VPN SERVER"
+Write-Host "==================================" -ForegroundColor Cyan
+
+# Criar pastas
+New-Item -ItemType Directory -Force "$InstallRoot" | Out-Null
+New-Item -ItemType Directory -Force "$InstallRoot\config" | Out-Null
+New-Item -ItemType Directory -Force "$InstallRoot\data" | Out-Null
+
+# Instalar WireGuard
+$WireGuard = "$env:ProgramFiles\WireGuard\wireguard.exe"
+
+if (!(Test-Path $WireGuard)) {
+
+    Write-Host "Instalando WireGuard..." -ForegroundColor Yellow
+
+    $Installer = "$env:TEMP\wireguard-amd64.msi"
+
+    Invoke-WebRequest `
+      "https://download.wireguard.com/windows-client/wireguard-amd64-0.5.3.msi" `
+      -OutFile $Installer
+
+    Start-Process msiexec.exe `
+      -ArgumentList "/i `"$Installer`" /qn" `
+      -Wait
+
+    Remove-Item $Installer -Force
+}
+
+# Firewall
+$Rules = @(
+    @{Name="AHVPN-HTTPS";Port=443;Protocol="TCP"},
+    @{Name="AHVPN-Headscale";Port=8080;Protocol="TCP"},
+    @{Name="AHVPN-WireGuard";Port=41641;Protocol="UDP"}
+)
+
+foreach ($Rule in $Rules) {
+
+    if (!(Get-NetFirewallRule -DisplayName $Rule.Name -ErrorAction SilentlyContinue)) {
+
+        New-NetFirewallRule `
+          -DisplayName $Rule.Name `
+          -Direction Inbound `
+          -Action Allow `
+          -Protocol $Rule.Protocol `
+          -LocalPort $Rule.Port `
+          -Profile Any | Out-Null
+    }
+}
+
+# Configuração Headscale
+$Config = @"
+server_url: https://$Domain
+listen_addr: 0.0.0.0:8080
+
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+
+derp:
+  server:
+    enabled: false
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  paths: []
+  auto_update_enabled: true
+  update_frequency: 24h
+"@
+
+$Config | Set-Content "$InstallRoot\config\config.yaml" -Encoding UTF8
+
+# Docker Compose
+$Compose = @'
+services:
+  headscale:
+    image: headscale/headscale:latest
+    container_name: headscale
+    restart: unless-stopped
+    command: serve
+    volumes:
+      - ./config:/etc/headscale
+      - ./data:/var/lib/headscale
+    ports:
+      - "8080:8080"
+'@
+
+$Compose | Set-Content "$InstallRoot\docker-compose.yml" -Encoding UTF8
+
+Write-Host ""
+Write-Host "ADRIANOHOWLAND VPN PREPARADO!" -ForegroundColor Green
+Write-Host "Diretorio: $InstallRoot"
+Write-Host "WireGuard: instalado/verificado"
+Write-Host "Headscale: arquivos preparados"
+Write-Host ""
+Write-Host "ATENCAO: Execute Headscale em uma VM Linux."
+Write-Host "Configure DNS, HTTPS e firewall externo antes de conectar clientes."
